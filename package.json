@@ -1,0 +1,10 @@
+{
+  "name": "p2p-call",
+  "version": "1.0.0",
+  "description": "Minimal 1:1 WebRTC video call prototype",
+  "private": true,
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=18" },
+  "dependencies": { "ws": "^8.18.0" }
+}

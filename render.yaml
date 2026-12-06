@@ -1,0 +1,17 @@
+# Render Blueprint: New > Blueprint in the Render dashboard, pick this repo, Apply.
+# Render asks for the two Cloudflare values (sync: false) on the first deploy.
+services:
+  - type: web
+    name: p2p-call
+    runtime: node
+    plan: free
+    region: frankfurt # or singapore; only affects page load and call setup, not call quality
+    buildCommand: npm ci --omit=dev
+    startCommand: npm start
+    healthCheckPath: /healthz
+    autoDeploy: true
+    envVars:
+      - key: CF_TURN_KEY_ID
+        sync: false
+      - key: CF_TURN_API_TOKEN
+        sync: false
