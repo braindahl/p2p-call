@@ -1,0 +1,604 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#000000">
+<title>P2P Call</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { --bg:#0b0c0f; --fg:#f2f3f5; --muted:#9aa0a8; --accent:#3b82f6; --danger:#e5484d; --btn:rgba(255,255,255,.16); }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--fg);
+    font:16px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; overflow:hidden; }
+  #app { position:fixed; inset:0; height:100dvh; width:100vw; background:#000; }
+  video { background:#000; }
+  #remote { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; }
+  #remote.contain { object-fit:contain; }
+  #local { position:absolute; right:calc(12px + env(safe-area-inset-right)); top:calc(12px + env(safe-area-inset-top));
+    width:28vw; max-width:160px; min-width:90px; aspect-ratio:3/4; object-fit:cover; border-radius:12px;
+    border:1px solid rgba(255,255,255,.25); box-shadow:0 4px 16px rgba(0,0,0,.5); z-index:5; }
+  #local.mirror { transform:scaleX(-1); }
+  #local.off { opacity:.25; }
+
+  /* Full-screen overlays (join, waiting, ended, error) */
+  .overlay { position:absolute; inset:0; z-index:20; display:flex; flex-direction:column; align-items:center;
+    justify-content:center; gap:14px; padding:24px calc(24px + env(safe-area-inset-right)) 24px calc(24px + env(safe-area-inset-left));
+    text-align:center; background:rgba(11,12,15,.92); }
+  .overlay.translucent { background:rgba(11,12,15,.6); }
+  .overlay[hidden] { display:none; }
+  .overlay h1 { margin:0; font-size:22px; }
+  .overlay p { margin:0; color:var(--muted); max-width:34ch; }
+  .link { font:13px ui-monospace, Menlo, monospace; background:rgba(255,255,255,.08); padding:8px 12px; border-radius:8px;
+    word-break:break-all; max-width:90vw; user-select:all; }
+  .primary { appearance:none; border:0; border-radius:999px; background:var(--accent); color:#fff; font:600 18px inherit;
+    font-family:inherit; padding:16px 36px; cursor:pointer; }
+  .secondary { appearance:none; border:1px solid rgba(255,255,255,.3); border-radius:999px; background:transparent; color:var(--fg);
+    font-family:inherit; font-size:16px; padding:10px 24px; cursor:pointer; }
+  #error { color:#ff8a8f; }
+
+  /* Bottom control bar */
+  #bar { position:absolute; left:0; right:0; bottom:0; z-index:10; display:flex; justify-content:center; gap:14px;
+    padding:12px 12px calc(14px + env(safe-area-inset-bottom)); background:linear-gradient(transparent, rgba(0,0,0,.55)); }
+  #bar[hidden] { display:none; }
+  .rb { appearance:none; border:0; width:54px; height:54px; border-radius:50%; background:var(--btn); color:#fff;
+    display:grid; place-items:center; cursor:pointer; backdrop-filter:blur(8px); -webkit-backdrop-filter:blur(8px); }
+  .rb svg { width:26px; height:26px; fill:none; stroke:currentColor; stroke-width:2; stroke-linecap:round; stroke-linejoin:round; }
+  .rb.off { background:#fff; color:#111; }
+  .rb.hang { background:var(--danger); }
+
+  /* Stats overlay */
+  #stats { position:absolute; left:calc(8px + env(safe-area-inset-left)); top:calc(8px + env(safe-area-inset-top)); z-index:8;
+    font:11px/1.35 ui-monospace, Menlo, monospace; background:rgba(0,0,0,.6); padding:6px 8px; border-radius:8px;
+    white-space:pre; pointer-events:none; max-width:calc(72vw - 20px); }
+  #stats[hidden] { display:none; }
+  #status { position:absolute; left:50%; transform:translateX(-50%); bottom:calc(86px + env(safe-area-inset-bottom)); z-index:9;
+    background:rgba(0,0,0,.65); padding:4px 12px; border-radius:999px; font-size:13px; }
+  #status[hidden] { display:none; }
+</style>
+</head>
+<body>
+<div id="app">
+  <video id="remote" autoplay playsinline></video>
+  <video id="local" autoplay playsinline muted></video>
+  <div id="stats" hidden></div>
+  <div id="status" hidden></div>
+
+  <!-- Shown before the call starts: required user gesture for camera/mic/audio -->
+  <div id="joinScreen" class="overlay">
+    <h1>Video call</h1>
+    <p>Room <b id="roomLabel"></b></p>
+    <button id="joinBtn" class="primary">Join call</button>
+    <p id="error"></p>
+  </div>
+
+  <!-- Shown while alone in the room -->
+  <div id="waiting" class="overlay translucent" hidden>
+    <h1>Waiting for the other person…</h1>
+    <p>Send them this link:</p>
+    <div class="link" id="shareLink"></div>
+    <button id="shareBtn" class="primary">Share</button>
+    <p id="shareMsg"></p>
+  </div>
+
+  <div id="ended" class="overlay" hidden>
+    <h1>Call ended</h1>
+    <button id="rejoinBtn" class="primary">Rejoin</button>
+  </div>
+
+  <div id="bar" hidden>
+    <button class="rb" id="micBtn" title="Mute microphone" aria-label="Mute microphone">
+      <svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/><path id="micSlash" d="M4 4l16 16" hidden/></svg>
+    </button>
+    <button class="rb" id="camBtn" title="Camera on/off" aria-label="Camera on/off">
+      <svg viewBox="0 0 24 24"><rect x="3" y="6" width="12" height="12" rx="2"/><path d="M15 10l6-3v10l-6-3"/><path id="camSlash" d="M4 4l16 16" hidden/></svg>
+    </button>
+    <button class="rb" id="flipBtn" title="Flip camera" aria-label="Flip camera">
+      <svg viewBox="0 0 24 24"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><path d="M9 13a3 3 0 0 1 5-2M15 13a3 3 0 0 1-5 2"/></svg>
+    </button>
+    <button class="rb" id="statsBtn" title="Stats" aria-label="Toggle stats">
+      <svg viewBox="0 0 24 24"><path d="M5 20V10M12 20V4M19 20v-7"/></svg>
+    </button>
+    <button class="rb hang" id="hangBtn" title="Hang up" aria-label="Hang up">
+      <svg viewBox="0 0 24 24"><path d="M3 14c5-5 13-5 18 0l-3 3-3-2v-3a10 10 0 0 0-6 0v3l-3 2z"/></svg>
+    </button>
+  </div>
+</div>
+
+<script>
+'use strict';
+/* ===================== Configuration (URL query overrides) ===================== */
+const Q = new URLSearchParams(location.search);
+const numParam = (k, d) => { const v = parseInt(Q.get(k), 10); return v > 0 ? v : d; };
+const CFG = {
+  bitrateKbps: numParam('bitrate', 4000),                       // max video bitrate
+  audioKbps:   numParam('audio', 96),                           // opus maxaveragebitrate
+  codec:       (Q.get('codec') || '').toLowerCase(),            // vp9|h264|av1|vp8
+  fps: 30,
+};
+const DEFAULT_CODEC_ORDER = ['video/vp9', 'video/h264', 'video/vp8'];
+const CODEC_MIME = { vp9: 'video/vp9', h264: 'video/h264', av1: 'video/av1', vp8: 'video/vp8' };
+
+/* ===================== DOM helpers ===================== */
+const $ = (id) => document.getElementById(id);
+const remoteEl = $('remote'), localEl = $('local');
+
+/* ===================== State ===================== */
+let room = '';
+let iceServers = [];
+let ws = null, wsBackoff = 1000, wsTimer = null, intentionalClose = false, everJoined = false;
+let pc = null;
+let polite = false, makingOffer = false, ignoreOffer = false, peerPresent = false;
+let localStream = null;
+let facing = 'user';
+let wakeLock = null;
+let inCall = false;
+let disconnectTimer = null;
+let statsTimer = null, prevStats = null;
+let statsVisible = true;
+
+/* ===================== UI helpers ===================== */
+function setStatus(msg) { const s = $('status'); s.textContent = msg || ''; s.hidden = !msg; }
+function showWaiting(on) { $('waiting').hidden = !on; }
+
+function getRoom() {
+  let id = location.hash.replace(/^#/, '');
+  if (!/^[A-Za-z0-9_-]{4,64}$/.test(id)) {
+    const a = new Uint8Array(10); crypto.getRandomValues(a);
+    const alphabet = 'abcdefghijkmnpqrstuvwxyz23456789';
+    id = Array.from(a, (b) => alphabet[b % alphabet.length]).join('');
+    location.hash = id;
+  }
+  return id;
+}
+
+/* ===================== Local media ===================== */
+function videoConstraints(face) {
+  return { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 }, facingMode: { ideal: face } };
+}
+const AUDIO_CONSTRAINTS = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+
+function explainMediaError(e) {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia)
+    return 'Camera access needs a secure (HTTPS) connection and a modern browser.';
+  switch (e && e.name) {
+    case 'NotAllowedError': case 'SecurityError':
+      return 'Camera/microphone permission was denied. Allow access in the browser or site settings and try again.';
+    case 'NotFoundError': case 'DevicesNotFoundError':
+      return 'No camera or microphone was found on this device.';
+    case 'NotReadableError': case 'TrackStartError':
+      return 'The camera or microphone is in use by another app. Close it and try again.';
+    case 'OverconstrainedError':
+      return 'The camera does not support the requested settings.';
+    default:
+      return 'Could not start camera/microphone: ' + ((e && (e.message || e.name)) || e);
+  }
+}
+
+async function getLocalMedia() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('insecure');
+  try {
+    return await navigator.mediaDevices.getUserMedia({ video: videoConstraints(facing), audio: AUDIO_CONSTRAINTS });
+  } catch (e) {
+    if (e && e.name === 'OverconstrainedError') // fall back to unconstrained
+      return await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+    throw e;
+  }
+}
+
+function prepareVideoTrack(t) {
+  if (t && 'contentHint' in t) t.contentHint = 'motion';
+  const s = t.getSettings ? t.getSettings() : {};
+  // Mirror preview only for the front camera
+  localEl.classList.toggle('mirror', (s.facingMode || facing) === 'user');
+}
+
+/* ===================== Signaling (WebSocket) ===================== */
+const DEBUG = Q.has('debug');
+function wsSend(obj) { if (DEBUG) console.log('>>', obj.type, obj.description ? obj.description.type : ''); if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
+
+function connectWS() {
+  clearTimeout(wsTimer);
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  ws = new WebSocket(`${proto}://${location.host}/ws?room=${encodeURIComponent(room)}`);
+  const sock = ws;
+  sock.onopen = () => { wsBackoff = 1000; };
+  sock.onmessage = (ev) => {
+    let msg; try { msg = JSON.parse(ev.data); } catch { return; }
+    handleSignal(msg).catch((e) => console.warn('signal error', e));
+  };
+  sock.onclose = () => {
+    if (sock !== ws || intentionalClose) return;
+    // The server tells the other side peer-left when we drop; rebuild from scratch on re-join.
+    teardownPeer();
+    setStatus('Reconnecting…');
+    wsTimer = setTimeout(connectWS, wsBackoff);
+    wsBackoff = Math.min(wsBackoff * 2, 10000);
+  };
+  sock.onerror = () => {};
+}
+
+async function handleSignal(msg) {
+  if (DEBUG) console.log('<<', msg.type, msg.description ? msg.description.type : '', pc && pc.signalingState);
+  switch (msg.type) {
+    case 'joined':
+      everJoined = true;
+      setStatus('');
+      polite = !!msg.polite;
+      teardownPeer();
+      peerPresent = !!msg.peerPresent;
+      if (peerPresent) startPeer(); else showWaiting(true);
+      break;
+    case 'peer-joined':
+      // Whoever is already in the room is the impolite peer: the newcomer was told polite=true.
+      // (Re-derived here because a peer that stayed behind after a rejoin never gets a new 'joined'.)
+      peerPresent = true;
+      polite = false;
+      teardownPeer();
+      startPeer();
+      break;
+    case 'peer-left':
+      teardownPeer();
+      peerPresent = false;
+      showWaiting(true);
+      break;
+    case 'full':
+      if (!everJoined) { intentionalClose = true; endCall(); showError('This room already has two people.'); }
+      break;
+    case 'description': await onDescription(msg.description); break;
+    case 'candidate': await onCandidate(msg.candidate); break;
+  }
+}
+
+/* ===================== Peer connection (perfect negotiation) ===================== */
+function startPeer() {
+  if (pc || !localStream) return;
+  pc = new RTCPeerConnection({ iceServers });
+  const conn = pc;
+  makingOffer = false; ignoreOffer = false;
+
+  conn.onicecandidate = ({ candidate }) => { if (candidate) wsSend({ type: 'candidate', candidate }); };
+
+  conn.ontrack = (ev) => {
+    const stream = ev.streams[0] || new MediaStream([ev.track]);
+    if (remoteEl.srcObject !== stream) remoteEl.srcObject = stream;
+    remoteEl.play().catch(() => {});
+    showWaiting(false);
+  };
+
+  conn.onnegotiationneeded = async () => {
+    try {
+      makingOffer = true;
+      const offer = await conn.createOffer();
+      offer.sdp = mungeOpus(offer.sdp);
+      if (conn.signalingState !== 'stable') return;
+      await conn.setLocalDescription(offer);
+      wsSend({ type: 'description', description: conn.localDescription });
+    } catch (e) {
+      // A remote offer can win the race between createOffer and setLocalDescription; the
+      // perfect-negotiation logic handles that case, so only log it quietly.
+      if (e && e.name === 'InvalidStateError') console.debug('offer superseded', e.message);
+      else console.warn('negotiation failed', e);
+    } finally { makingOffer = false; }
+  };
+
+  conn.onsignalingstatechange = () => { if (conn.signalingState === 'stable') applyVideoParams(); };
+
+  conn.oniceconnectionstatechange = () => {
+    const st = conn.iceConnectionState;
+    clearTimeout(disconnectTimer);
+    if (st === 'failed') conn.restartIce();
+    else if (st === 'disconnected') disconnectTimer = setTimeout(() => {
+      if (pc === conn && conn.iceConnectionState === 'disconnected') conn.restartIce();
+    }, 4000);
+  };
+  conn.onconnectionstatechange = () => {
+    if (conn.connectionState === 'connected') { applyVideoParams(); showWaiting(false); setStatus(''); }
+    else if (conn.connectionState === 'connecting') setStatus('Connecting…');
+    else if (conn.connectionState === 'disconnected') setStatus('Connection unstable…');
+  };
+
+  // Add tracks (creates transceivers), then set codec preferences on the video transceiver.
+  for (const t of localStream.getTracks()) conn.addTrack(t, localStream);
+  setCodecPreferences(conn);
+}
+
+async function onDescription(description) {
+  if (!pc) { if (!peerPresent) return; startPeer(); }
+  const conn = pc;
+  const offerCollision = description.type === 'offer' && (makingOffer || conn.signalingState !== 'stable');
+  ignoreOffer = !polite && offerCollision;
+  if (ignoreOffer) return;
+  await conn.setRemoteDescription(description); // implicit rollback for the polite peer
+  if (description.type === 'offer') {
+    const answer = await conn.createAnswer();
+    answer.sdp = mungeOpus(answer.sdp);
+    await conn.setLocalDescription(answer);
+    wsSend({ type: 'description', description: conn.localDescription });
+  }
+}
+
+async function onCandidate(candidate) {
+  if (!pc) return;
+  try { await pc.addIceCandidate(candidate); }
+  catch (e) { if (!ignoreOffer) console.warn('addIceCandidate failed', e); }
+}
+
+function teardownPeer() {
+  clearTimeout(disconnectTimer);
+  if (pc) {
+    pc.onicecandidate = pc.ontrack = pc.onnegotiationneeded = pc.onsignalingstatechange =
+      pc.oniceconnectionstatechange = pc.onconnectionstatechange = null;
+    pc.close(); pc = null;
+  }
+  remoteEl.srcObject = null;
+  prevStats = null;
+  makingOffer = false; ignoreOffer = false;
+}
+
+/* ===================== Quality tuning ===================== */
+/** Order video codecs: requested first, then default order, then the rest; rtx/red/ulpfec last. */
+function setCodecPreferences(conn) {
+  try {
+    if (!window.RTCRtpReceiver || !RTCRtpReceiver.getCapabilities) return;
+    const caps = RTCRtpReceiver.getCapabilities('video');
+    if (!caps || !caps.codecs) return;
+    const tr = conn.getTransceivers().find((t) => t.sender && t.sender.track && t.sender.track.kind === 'video');
+    if (!tr || !tr.setCodecPreferences) return;
+    const want = (CODEC_MIME[CFG.codec] ? [CODEC_MIME[CFG.codec]] : []).concat(DEFAULT_CODEC_ORDER);
+    const isAux = (c) => /\/(rtx|red|ulpfec|flexfec-03)$/i.test(c.mimeType);
+    const real = caps.codecs.filter((c) => !isAux(c));
+    const aux = caps.codecs.filter(isAux);
+    const rank = (c) => { const i = want.indexOf(c.mimeType.toLowerCase()); return i < 0 ? 99 : i; };
+    const sorted = real.map((c, i) => [c, i]).sort((a, b) => rank(a[0]) - rank(b[0]) || a[1] - b[1]).map((x) => x[0]);
+    tr.setCodecPreferences(sorted.concat(aux));
+  } catch (e) { /* unsupported: ignore */ }
+}
+
+/** Set max bitrate / framerate / degradation preference on the video sender.
+ *  Calls are serialised: overlapping getParameters/setParameters cycles make setParameters throw. */
+let applying = false, applyAgain = false;
+async function applyVideoParams() {
+  if (applying) { applyAgain = true; return; }
+  applying = true;
+  try {
+    do {
+      applyAgain = false;
+      const conn = pc;
+      const sender = conn && conn.getSenders().find((s) => s.track && s.track.kind === 'video');
+      if (!sender || !sender.getParameters) break;
+      try {
+        const p = sender.getParameters();
+        if (!p.encodings || !p.encodings.length) p.encodings = [{}];
+        p.encodings[0].maxBitrate = CFG.bitrateKbps * 1000;
+        p.encodings[0].maxFramerate = CFG.fps;
+        p.degradationPreference = 'balanced';
+        await sender.setParameters(p);
+      } catch (e) { console.warn('setParameters failed', e); }
+    } while (applyAgain);
+  } finally { applying = false; }
+}
+
+/** Add opus bitrate hints to the SDP. No-op if opus is not present. */
+function mungeOpus(sdp) {
+  try {
+    const m = /a=rtpmap:(\d+) opus\/48000/i.exec(sdp);
+    if (!m) return sdp;
+    const pt = m[1];
+    const want = { maxaveragebitrate: CFG.audioKbps * 1000, useinbandfec: 1 };
+    const re = new RegExp(`^a=fmtp:${pt} (.*)$`, 'm');
+    const f = re.exec(sdp);
+    if (f) {
+      let params = f[1].replace(/\r$/, '');
+      for (const [k, v] of Object.entries(want)) {
+        const kr = new RegExp(`(^|;\\s*)${k}=[^;]*`);
+        params = kr.test(params) ? params.replace(kr, `$1${k}=${v}`) : params + `;${k}=${v}`;
+      }
+      return sdp.replace(re, `a=fmtp:${pt} ${params}` + (f[0].endsWith('\r') ? '\r' : ''));
+    }
+    // No fmtp line yet: insert one after the rtpmap line.
+    const lineRe = new RegExp(`^(a=rtpmap:${pt} opus/48000[^\\r\\n]*)(\\r?\\n)`, 'mi');
+    return sdp.replace(lineRe, (_, l, nl) => `${l}${nl}a=fmtp:${pt} ${Object.entries(want).map(([k, v]) => k + '=' + v).join(';')}${nl}`);
+  } catch (e) { return sdp; }
+}
+
+/* ===================== Controls ===================== */
+function bindControls() {
+  $('micBtn').onclick = () => {
+    const t = localStream && localStream.getAudioTracks()[0]; if (!t) return;
+    t.enabled = !t.enabled;
+    $('micBtn').classList.toggle('off', !t.enabled); $('micSlash').hidden = t.enabled;
+  };
+  $('camBtn').onclick = () => {
+    const t = localStream && localStream.getVideoTracks()[0]; if (!t) return;
+    t.enabled = !t.enabled;
+    $('camBtn').classList.toggle('off', !t.enabled); $('camSlash').hidden = t.enabled;
+    localEl.classList.toggle('off', !t.enabled);
+  };
+  $('flipBtn').onclick = flipCamera;
+  $('statsBtn').onclick = () => { statsVisible = !statsVisible; $('stats').hidden = !statsVisible; };
+  $('hangBtn').onclick = hangUp;
+  remoteEl.onclick = () => remoteEl.classList.toggle('contain');
+  $('shareBtn').onclick = shareLink;
+  $('rejoinBtn').onclick = () => { $('ended').hidden = true; start(); };
+}
+
+async function flipCamera() {
+  if (!localStream) return;
+  const old = localStream.getVideoTracks()[0];
+  const wasEnabled = old ? old.enabled : true;
+  const next = facing === 'user' ? 'environment' : 'user';
+  try {
+    if (old) old.stop(); // some mobile browsers cannot open two cameras at once
+    const s = await navigator.mediaDevices.getUserMedia({ video: videoConstraints(next) });
+    const nt = s.getVideoTracks()[0];
+    nt.enabled = wasEnabled;
+    prepareVideoTrack(nt);
+    if (old) localStream.removeTrack(old);
+    localStream.addTrack(nt);
+    facing = next;
+    localEl.srcObject = localStream;
+    prepareVideoTrack(nt);
+    const sender = pc && pc.getSenders().find((x) => x.track && x.track.kind === 'video' || x.track === old);
+    if (sender) { await sender.replaceTrack(nt); applyVideoParams(); }
+  } catch (e) {
+    setStatus('Could not switch camera');
+    setTimeout(() => setStatus(''), 2500);
+    try { // try to recover the previous camera
+      const s = await navigator.mediaDevices.getUserMedia({ video: videoConstraints(facing) });
+      const nt = s.getVideoTracks()[0]; prepareVideoTrack(nt);
+      if (old) localStream.removeTrack(old);
+      localStream.addTrack(nt);
+      const sender = pc && pc.getSenders().find((x) => x.track === old || (x.track && x.track.kind === 'video') || x.track === null);
+      if (sender) sender.replaceTrack(nt);
+    } catch {}
+  }
+}
+
+async function shareLink() {
+  const url = location.href;
+  try {
+    if (navigator.share) { await navigator.share({ title: 'Join my video call', url }); return; }
+    await navigator.clipboard.writeText(url);
+    $('shareMsg').textContent = 'Link copied';
+  } catch (e) {
+    if (e && e.name === 'AbortError') return;
+    $('shareMsg').textContent = 'Copy the link above manually';
+  }
+}
+
+/* ===================== Wake lock ===================== */
+async function acquireWakeLock() {
+  try {
+    if ('wakeLock' in navigator && inCall && !wakeLock) {
+      wakeLock = await navigator.wakeLock.request('screen');
+      wakeLock.addEventListener('release', () => { wakeLock = null; });
+    }
+  } catch (e) { /* not allowed: ignore */ }
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') acquireWakeLock(); });
+
+/* ===================== Stats ===================== */
+function startStats() {
+  clearInterval(statsTimer);
+  statsTimer = setInterval(updateStats, 1000);
+}
+
+async function updateStats() {
+  const conn = pc;
+  const el = $('stats');
+  if (!conn || !statsVisible) return;
+  let report;
+  try { report = await conn.getStats(); } catch { return; }
+  const by = {}; report.forEach((r) => { by[r.id] = r; });
+  const now = performance.now();
+  let pair = null, out = null, inb = null;
+  report.forEach((r) => {
+    if (r.type === 'transport' && r.selectedCandidatePairId && by[r.selectedCandidatePairId]) pair = by[r.selectedCandidatePairId];
+    if (r.type === 'outbound-rtp' && (r.kind || r.mediaType) === 'video' && !r.isRemote) out = out || r;
+    if (r.type === 'inbound-rtp' && (r.kind || r.mediaType) === 'video' && !r.isRemote) inb = inb || r;
+  });
+  if (!pair) report.forEach((r) => { // Firefox/Safari fallback
+    if (r.type === 'candidate-pair' && (r.selected || (r.nominated && r.state === 'succeeded'))) pair = pair || r;
+  });
+
+  const lines = [];
+  if (pair) {
+    const l = by[pair.localCandidateId], r = by[pair.remoteCandidateId];
+    const lt = l && l.candidateType, rt = r && r.candidateType;
+    const relay = lt === 'relay' || rt === 'relay';
+    const proto = (l && (l.protocol || '')).toUpperCase();
+    lines.push(`conn: ${relay ? 'relay (TURN)' : 'direct'} ${lt || '?'}/${rt || '?'} ${proto}`);
+    lines.push(`rtt: ${pair.currentRoundTripTime != null ? Math.round(pair.currentRoundTripTime * 1000) + ' ms' : '-'}`);
+  } else lines.push('conn: -');
+
+  const dt = prevStats ? (now - prevStats.t) / 1000 : 0;
+  const kbps = (cur, prev) => (dt > 0 && prev != null && cur != null) ? Math.max(0, Math.round(((cur - prev) * 8) / dt / 1000)) : null;
+  const fmt = (v, u) => v == null ? '-' : v + u;
+  const res = (r) => r && r.frameWidth ? `${r.frameWidth}x${r.frameHeight}@${Math.round(r.framesPerSecond || 0)}` : '-';
+  const codecOf = (r) => { const c = r && r.codecId && by[r.codecId]; return c ? c.mimeType.replace('video/', '') : '-'; };
+
+  const sendK = out && prevStats ? kbps(out.bytesSent, prevStats.bytesSent) : null;
+  const recvK = inb && prevStats ? kbps(inb.bytesReceived, prevStats.bytesReceived) : null;
+  let loss = null;
+  if (inb && prevStats && prevStats.packetsReceived != null) {
+    const dRecv = inb.packetsReceived - prevStats.packetsReceived, dLost = inb.packetsLost - prevStats.packetsLost;
+    loss = dRecv + dLost > 0 ? Math.max(0, (dLost / (dRecv + dLost)) * 100).toFixed(1) : '0.0';
+  }
+  lines.push(`send: ${fmt(sendK, ' kbps')}  ${res(out)}`);
+  lines.push(`recv: ${fmt(recvK, ' kbps')}  ${res(inb)}`);
+  lines.push(`codec: out ${codecOf(out)} / in ${codecOf(inb)}`);
+  lines.push(`loss: ${fmt(loss, '%')}`);
+  lines.push(`limit: ${(out && out.qualityLimitationReason) || '-'}`);
+  el.textContent = lines.join('\n');
+
+  prevStats = {
+    t: now,
+    bytesSent: out && out.bytesSent, bytesReceived: inb && inb.bytesReceived,
+    packetsReceived: inb && inb.packetsReceived, packetsLost: inb && inb.packetsLost,
+  };
+}
+
+/* ===================== Call lifecycle ===================== */
+function showError(msg) { $('error').textContent = msg; $('joinScreen').hidden = false; $('joinBtn').disabled = false; }
+
+async function start() {
+  $('error').textContent = '';
+  $('joinBtn').disabled = true;
+  intentionalClose = false; everJoined = false; wsBackoff = 1000;
+  try {
+    localStream = await getLocalMedia();
+  } catch (e) {
+    showError(explainMediaError(e));
+    return;
+  }
+  prepareVideoTrack(localStream.getVideoTracks()[0]);
+  localEl.srcObject = localStream;
+  localEl.play().catch(() => {});
+  try {
+    const r = await fetch('/config', { cache: 'no-store' });
+    iceServers = (await r.json()).iceServers || [];
+  } catch (e) { iceServers = [{ urls: 'stun:stun.l.google.com:19302' }]; }
+
+  inCall = true;
+  $('joinScreen').hidden = true;
+  $('bar').hidden = false;
+  $('stats').hidden = !statsVisible;
+  showWaiting(false);
+  setStatus('Connecting…');
+  acquireWakeLock();
+  startStats();
+  connectWS();
+}
+
+function endCall() {
+  inCall = false;
+  intentionalClose = true;
+  clearTimeout(wsTimer); clearInterval(statsTimer);
+  if (ws) { try { ws.close(); } catch {} ws = null; }
+  teardownPeer();
+  if (localStream) { localStream.getTracks().forEach((t) => t.stop()); localStream = null; }
+  localEl.srcObject = null;
+  if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
+  $('bar').hidden = true; $('stats').hidden = true;
+  showWaiting(false); setStatus('');
+  for (const id of ['micBtn', 'camBtn']) $(id).classList.remove('off');
+  $('micSlash').hidden = $('camSlash').hidden = true;
+  localEl.classList.remove('off');
+}
+
+function hangUp() { endCall(); $('ended').hidden = false; }
+
+/* ===================== Init ===================== */
+room = getRoom();
+$('roomLabel').textContent = room;
+$('shareLink').textContent = location.href;
+window.addEventListener('hashchange', () => { $('shareLink').textContent = location.href; });
+bindControls();
+$('joinBtn').onclick = start;
+
+// Read-only handle for debugging / automated tests.
+window.__p2p = { get pc() { return pc; }, get config() { return CFG; }, mungeOpus };
+</script>
+</body>
+</html>
